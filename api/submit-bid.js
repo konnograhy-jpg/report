@@ -7,7 +7,7 @@
 import crypto from 'node:crypto';
 
 const PCC_HOST_ALLOWLIST = new Set(['web.pcc.gov.tw']);
-const REQUEST_TIMEOUT_MS = 5000;
+const REQUEST_TIMEOUT_MS = 6500;
 
 /** 將預算字串或數字正規化為整數金額 */
 function parseBudgetAmount(val) {
@@ -93,7 +93,7 @@ async function fetchPccTenderDetails(tenderUrl) {
       },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
     });
-    if (!res.ok) return { ok: false, reason: `http_${res.status}` };
+    if (!res.ok) return { ok: false, reason: `http_${res.status}`, url: safeUrl };
 
     const html = await res.text();
     const cleanText = stripHtml(html);
@@ -118,8 +118,41 @@ async function fetchPccTenderDetails(tenderUrl) {
 
     return { ok: true, agencyAddress, deadline, opening, evaluation, awardMethod, openingLocation, url: safeUrl };
   } catch (err) {
-    return { ok: false, reason: err.message || 'fetch_failed' };
+    return { ok: false, reason: err.message || 'fetch_failed', url: safeUrl };
   }
+}
+
+/** 將前端帶入的備援明細正規化為與即時抓取相同結構 */
+function normalizeFallbackDetails(rawDetails, safeUrl) {
+  if (!rawDetails || typeof rawDetails !== 'object') {
+    return { agencyAddress: '', deadline: null, opening: null, evaluation: null, awardMethod: '', openingLocation: '', url: safeUrl };
+  }
+  const cleanStr = (v) => (typeof v === 'string' ? v.trim() : '');
+  return {
+    agencyAddress: cleanStr(rawDetails.agencyAddress),
+    deadline: parseRocDateTime(cleanStr(rawDetails.deadline)),
+    opening: parseRocDateTime(cleanStr(rawDetails.opening)),
+    evaluation: parseRocDateTime(cleanStr(rawDetails.evaluation)),
+    awardMethod: cleanStr(rawDetails.awardMethod),
+    openingLocation: cleanStr(rawDetails.openingLocation),
+    url: safeUrl
+  };
+}
+
+/** 合併即時抓取與前端備援明細（即時優先，缺漏時以備援補齊） */
+function mergeTenderDetails(scraped, fallback) {
+  const s = scraped || {};
+  const f = fallback || {};
+  return {
+    ok: Boolean(s.ok || f.agencyAddress || f.deadline || f.opening),
+    agencyAddress: s.agencyAddress || f.agencyAddress || '',
+    deadline: s.deadline || f.deadline || null,
+    opening: s.opening || f.opening || null,
+    evaluation: s.evaluation || f.evaluation || null,
+    awardMethod: s.awardMethod || f.awardMethod || '',
+    openingLocation: s.openingLocation || f.openingLocation || '',
+    url: s.url || f.url || ''
+  };
 }
 
 /** 跳脫 Telegram HTML 特殊字元 */
@@ -398,7 +431,10 @@ export default async function handler(req, res) {
     console.log('[submit-bid upstream response]:', upstream.status, JSON.stringify(result));
 
     if (upstream.status === 201) {
-      const details = await fetchPccTenderDetails(payload.tender_url);
+      const safeTenderUrl = sanitizePccUrl(payload.tender_url);
+      const scrapedDetails = await fetchPccTenderDetails(payload.tender_url);
+      const fallbackDetails = normalizeFallbackDetails(payload.pcc_details, safeTenderUrl);
+      const details = mergeTenderDetails(scrapedDetails, fallbackDetails);
       const [tgResult, calResult] = await Promise.allSettled([
         sendTelegramBidNotice(cleanPayload, details),
         createGoogleCalendarEvents(cleanPayload, details)
@@ -408,6 +444,7 @@ export default async function handler(req, res) {
         ...result,
         notifications: {
           pccDetails: details.ok,
+          pccScraped: Boolean(scrapedDetails.ok),
           telegram: tgResult.status === 'fulfilled' ? tgResult.value : { ok: false, reason: tgResult.reason?.message },
           calendar: calResult.status === 'fulfilled' ? calResult.value : { ok: false, reason: calResult.reason?.message }
         }
