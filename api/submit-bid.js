@@ -44,18 +44,28 @@ function stripHtml(html) {
     .trim();
 }
 
-/** 將民國日期時間 (如 115/11/18 12:00) 轉為西元與 ISO 格式 */
+/** 將民國日期時間 (如 115/11/18 12:00 或 115年12月23日上午09:30) 轉為西元與 ISO 格式 */
 function parseRocDateTime(rocStr) {
   if (!rocStr) return null;
-  const match = String(rocStr).match(/(\d{2,3})\/(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?/);
+  const match = String(rocStr).match(
+    /(\d{2,3})\s*[\/年]\s*(\d{1,2})\s*[\/月]\s*(\d{1,2})\s*日?(?:\s*[（(][^）)]*[）)])?(?:\s*(上午|下午|中午|晚上))?\s*(?:(\d{1,2}):(\d{2}))?/
+  );
   if (!match) return null;
 
   const year = parseInt(match[1], 10) + 1911;
   const month = String(parseInt(match[2], 10)).padStart(2, '0');
   const day = String(parseInt(match[3], 10)).padStart(2, '0');
-  const hour = match[4] ? String(parseInt(match[4], 10)).padStart(2, '0') : '09';
-  const minute = match[5] ? String(parseInt(match[5], 10)).padStart(2, '0') : '00';
-  const hasTime = Boolean(match[4]);
+  const period = match[4] || '';
+  const hasTime = Boolean(match[5]);
+  let hourNum = hasTime ? parseInt(match[5], 10) : 9;
+  const minute = match[6] ? String(parseInt(match[6], 10)).padStart(2, '0') : '00';
+
+  if (hasTime && (period === '下午' || period === '晚上') && hourNum < 12) {
+    hourNum += 12;
+  } else if (hasTime && period === '上午' && hourNum === 12) {
+    hourNum = 0;
+  }
+  const hour = String(hourNum).padStart(2, '0');
 
   return {
     roc: rocStr.trim(),
@@ -113,7 +123,9 @@ async function fetchPccTenderDetails(tenderUrl) {
     const awardMatch = cleanText.match(/決標方式\s+(.+?)(?:\s+是否電子報價|\s+新增公告傳輸次數|\s+是否複數決標|$)/);
     const awardMethod = awardMatch ? awardMatch[1].trim() : '';
 
-    const evalMatch = cleanText.match(/(?:評選時間|評選日期|評審時間|評審日期)\s+(\d{2,3}\/\d{1,2}\/\d{1,2}(?:\s+\d{1,2}:\d{2})?)/);
+    const evalMatch = cleanText.match(
+      /(?:評選時間|評選日期|評選作業|評選會議|評審時間|評審日期|評審作業|評審會議)\s*[：:]?\s*(\d{2,3}\s*[\/年]\s*\d{1,2}\s*[\/月]\s*\d{1,2}\s*日?(?:\s*[（(][^）)]*[）)])?(?:\s*(?:上午|下午|中午|晚上))?(?:\s*\d{1,2}:\d{2})?)/
+    );
     const evaluation = evalMatch ? parseRocDateTime(evalMatch[1]) : null;
 
     return { ok: true, agencyAddress, deadline, opening, evaluation, awardMethod, openingLocation, url: safeUrl };
@@ -317,7 +329,7 @@ async function createGoogleCalendarEvents(bid, details) {
     `標案名稱：${cleanTenderName}`,
     `標案案號：${bid.tender_id}`,
     details.url ? `採購網公告：${details.url}` : '',
-    '評選資訊待gpt核實補充'
+    !details.evaluation ? '評選資訊待gpt核實補充' : ''
   ].filter(Boolean).join('\n');
 
   const pushEvent = async (calendarId, summary, isoStart, durationMins, location) => {
